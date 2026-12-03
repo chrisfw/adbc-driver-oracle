@@ -510,29 +510,75 @@ func (c *connectionImpl) planPartitions(ctx context.Context, q *splittableQuery,
 func (s *statementImpl) partitionSchema(ctx context.Context, query, scn string) (*arrow.Schema, map[int]arrow.DataType, error) {
 	pol := s.cnxn.typePolicy()
 
-	probe := query
+	base := query
 	if scn != "" {
 		// Sample at the same snapshot the slices read, so the types describe
 		// the data being returned rather than the data as it is now.
-		probe = "SELECT * FROM (" + wrappable(query) + ") AS OF SCN " + scn
-	}
-	if n := pol.numberScanRows; n > 0 {
-		probe = "SELECT * FROM (" + wrappable(probe) + ") WHERE ROWNUM <= " + itoa(n)
-	} else {
-		probe = describeQuery(probe)
+		base = "SELECT * FROM (" + wrappable(query) + ") AS OF SCN " + scn
 	}
 
 	sess, err := s.cnxn.session(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
-	rows, err := sess.QueryContext(ctx, probe)
+
+	// Describe first: "WHERE 1 = 0" around the query is parsed and planned
+	// but never runs it. When every column's type is known from that (no
+	// unconstrained NUMBER left unpinned by OptionNumberTypes, no geometry
+	// whose SRID needs a row), the schema comes from the description alone.
+	// Sampling a filtered query ran all of its filter: a ROWID IN (subquery)
+	// read had to finish the subquery before its first row, so a partitioned
+	// read ran its query twice (2026-12-03, about 6 minutes per slice of a
+	// history table).
+	rows, err := sess.QueryContext(ctx, describeQuery(base))
+	if err != nil {
+		return nil, nil, s.ErrorHelper.WrapIO(err, "could not describe the query for partitioning")
+	}
+	colTypes, err := rows.ColumnTypes()
+	if err != nil {
+		rows.Close()
+		return nil, nil, s.ErrorHelper.WrapIO(err, "could not describe the query for partitioning")
+	}
+	forced := pinnedNumberTypes(colTypes, s.numberTypes)
+	needData := false
+	for i, ct := range colTypes {
+		switch strings.ToUpper(ct.DatabaseTypeName()) {
+		case "SDO_GEOMETRY", "MDSYS.SDO_GEOMETRY", "XMLTYPE":
+			needData = true
+		case "NUMBER":
+			if _, pinned := forced[i]; pinned || pol.numberScanRows <= 0 {
+				continue
+			}
+			p, sc, ok := ct.DecimalSize()
+			if numberNeedsInference(p, sc, ok, pol) {
+				needData = true
+			}
+		}
+	}
+	if !needData {
+		dr := &oracleRecordReader{rows: rows, policy: pol, batchRows: readerBatchRows, forcedTypes: forced}
+		schema, err := dr.NextResultSet(ctx, nil, 0)
+		rows.Close()
+		if err != nil {
+			return nil, nil, err
+		}
+		return schema, dr.inferredTypes, nil
+	}
+	rows.Close()
+
+	probe := base
+	if n := pol.numberScanRows; n > 0 {
+		probe = "SELECT * FROM (" + wrappable(probe) + ") WHERE ROWNUM <= " + itoa(n)
+	} else {
+		probe = describeQuery(probe)
+	}
+	rows, err = sess.QueryContext(ctx, probe)
 	if err != nil {
 		return nil, nil, s.ErrorHelper.WrapIO(err, "could not describe the query for partitioning")
 	}
 	defer rows.Close()
 
-	probeReader := &oracleRecordReader{rows: rows, policy: pol, batchRows: readerBatchRows}
+	probeReader := &oracleRecordReader{rows: rows, policy: pol, batchRows: readerBatchRows, forcedTypes: forced}
 	schema, err := probeReader.NextResultSet(ctx, nil, 0)
 	if err != nil {
 		return nil, nil, err

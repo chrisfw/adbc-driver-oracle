@@ -90,6 +90,13 @@ const (
 	// rung multiplies server I/O.
 	OptionPartitionCount = "oracle.partition_count"
 
+	// OptionNumberTypes pins the Arrow type of unconstrained NUMBER columns
+	// of a statement's result, so the driver need not sample data to type
+	// them: a JSON object of column name to "int64", "float64", "string" or
+	// "decimal(P,S)". A caller that knows the columns (the data dictionary, a
+	// catalog) sets it; a column it does not name is inferred as before.
+	OptionNumberTypes = "oracle.number_types"
+
 	// number_overflow is what happens when a value does not fit the type
 	// inferred from the sample: "error" (default) fails the read naming the
 	// column and value, "null" nulls that value and logs once.

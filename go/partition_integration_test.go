@@ -853,3 +853,62 @@ func TestIntegration_HashBucketsPartitionTheTable(t *testing.T) {
 		t.Errorf("only %d of %d hash buckets held any rows", nonEmpty, buckets)
 	}
 }
+
+// ExecutePartitions types a query from its description alone when every
+// column's type is declared: the query itself never runs. The filter here
+// divides by zero for every row, so running it (the old sampling probe did,
+// and for a ROWID IN (subquery) read that meant the whole subquery) fails.
+func TestIntegration_PartitionsDescribeWithoutRunning(t *testing.T) {
+	ctx, _, cnxn := openPartitionDatabase(t, nil)
+	const table = "P_DESCRIBE_ONLY"
+	dropTable(ctx, t, cnxn, table)
+	execUpdate(ctx, t, cnxn, `CREATE TABLE `+table+` (ID NUMBER(10), AMT NUMBER(12,2), NAME VARCHAR2(20), FREE NUMBER)`)
+	t.Cleanup(func() { dropTable(ctx, t, cnxn, table) })
+	execUpdate(ctx, t, cnxn, `INSERT INTO `+table+` SELECT LEVEL, LEVEL / 4, 'n', LEVEL / 7 FROM DUAL CONNECT BY LEVEL <= 50`)
+
+	run := func(query string, opts map[string]string) (*arrow.Schema, error) {
+		stmt, err := cnxn.NewStatement()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stmt.Close()
+		if err := stmt.SetOption(OptionPartitionCount, "1"); err != nil {
+			t.Fatal(err)
+		}
+		for k, v := range opts {
+			if err := stmt.SetOption(k, v); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := stmt.SetSqlQuery(query); err != nil {
+			t.Fatal(err)
+		}
+		schema, _, _, err := stmt.ExecutePartitions(ctx)
+		return schema, err
+	}
+	poison := " FROM " + table + " WHERE 1 / (ID - ID) = 1"
+
+	// Declared types only: described, never run.
+	schema, err := run("SELECT ID, AMT, NAME"+poison, nil)
+	if err != nil {
+		t.Fatalf("a fully declared query was run to type it: %v", err)
+	}
+	if schema.NumFields() != 3 || schema.Field(0).Type.ID() != arrow.INT64 {
+		t.Fatalf("schema %s", schema)
+	}
+
+	// An unconstrained NUMBER pinned by OptionNumberTypes: still not run, and
+	// the pin is the column's type.
+	schema, err = run("SELECT ID, FREE"+poison, map[string]string{OptionNumberTypes: `{"free":"decimal(20,6)"}`})
+	if err != nil {
+		t.Fatalf("a query whose unconstrained NUMBER was pinned was run: %v", err)
+	}
+	if d, ok := schema.Field(1).Type.(*arrow.Decimal128Type); !ok || d.Precision != 20 || d.Scale != 6 {
+		t.Fatalf("FREE came back as %s, not the pinned decimal(20,6)", schema.Field(1).Type)
+	}
+
+	// Unpinned and unconstrained: the data is sampled, so the poison runs.
+	if _, err := run("SELECT ID, FREE"+poison, nil); err == nil {
+		t.Fatal("an unconstrained NUMBER was typed without sampling; this test no longer shows the probe")
+	}
+}

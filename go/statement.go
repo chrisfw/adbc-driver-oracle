@@ -95,6 +95,8 @@ type statementImpl struct {
 	// partitionCountOpt overrides the connection's partition count for this
 	// statement. Zero means unset.
 	partitionCountOpt int
+	// numberTypes are OptionNumberTypes' pinned types, by upper-case column.
+	numberTypes map[string]arrow.DataType
 }
 
 func (s *statementImpl) Base() *driverbase.StatementImplBase {
@@ -134,6 +136,13 @@ func (s *statementImpl) SetOption(key, value string) error {
 				s.ingestClobColumns[strings.ToUpper(name)] = true
 			}
 		}
+		return nil
+	case OptionNumberTypes:
+		m, err := parseNumberTypes(value)
+		if err != nil {
+			return s.ErrorHelper.Errorf(adbc.StatusInvalidArgument, "%s: %s", OptionNumberTypes, err)
+		}
+		s.numberTypes = m
 		return nil
 	case OptionPartitionCount:
 		n, err := strconv.Atoi(value)
