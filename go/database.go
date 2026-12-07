@@ -20,6 +20,7 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"fmt"
+	"net"
 	"net/url"
 	"strconv"
 	"strings"
@@ -41,7 +42,8 @@ type databaseImpl struct {
 	password       string
 	walletLocation string
 	walletPassword string
-	walletContent  string // Inline ewallet.pem content (avoids temp dir)
+	servers        []string // further host:port addresses (OptionServers)
+	walletContent  string   // Inline ewallet.pem content (avoids temp dir)
 	dsn            string
 
 	// Performance tuning
@@ -119,6 +121,16 @@ func (db *databaseImpl) SetOption(key string, val string) error {
 		db.walletContent = val
 	case OptionDSN:
 		db.dsn = val
+	case OptionServers:
+		db.servers = nil
+		for _, a := range strings.Split(val, ",") {
+			if a = strings.TrimSpace(a); a != "" {
+				if _, _, err := net.SplitHostPort(a); err != nil {
+					return db.ErrorHelper.Errorf(adbc.StatusInvalidArgument, "%s: %q is not host:port", OptionServers, a)
+				}
+				db.servers = append(db.servers, a)
+			}
+		}
 	case OptionPoolSize:
 		if n, err := strconv.Atoi(val); err == nil && n > 0 {
 			db.poolSize = n
@@ -364,8 +376,21 @@ func (db *databaseImpl) buildDSN() string {
 		return db.dsn
 	}
 
-	return assembleOracleURL(db.user, db.password, db.hostname, db.port, db.serviceName,
-		db.walletLocation, db.walletPassword, db.lobFetch, db.effectivePrefetchRows())
+	return withServers(assembleOracleURL(db.user, db.password, db.hostname, db.port, db.serviceName,
+		db.walletLocation, db.walletPassword, db.lobFetch, db.effectivePrefetchRows()), db.servers)
+}
+
+// withServers adds go-ora's server parameter once per further address: the
+// connect tries the URL's host first, then these in order.
+func withServers(dsn string, servers []string) string {
+	if len(servers) == 0 {
+		return dsn
+	}
+	q := url.Values{"server": servers}.Encode()
+	if strings.Contains(dsn, "?") {
+		return dsn + "&" + q
+	}
+	return dsn + "?" + q
 }
 
 // assembleOracleURL builds the oracle://user:pass@host:port/service URL with

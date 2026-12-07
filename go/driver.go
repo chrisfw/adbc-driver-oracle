@@ -43,6 +43,12 @@ const (
 	// connections * (1 + ingest_workers).
 	OptionPoolSize = "oracle.pool_size"
 
+	// servers is a comma-separated list of further host:port addresses of the
+	// same database (a RAC's other nodes, a TNS ADDRESS_LIST): go-ora tries
+	// the hostname first, then each of these in turn when a connect fails or
+	// is refused. Used with server_hostname/port/service_name (not with dsn).
+	OptionServers = "oracle.servers"
+
 	// ingest_workers is how many insert workers a bulk ingest may run in
 	// parallel (default 1 for a bound batch, 4 for a bound stream).
 	//
