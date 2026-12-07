@@ -67,11 +67,35 @@ type IdentifierSpec struct {
 	// Frontiers are the family's next-number counters, as stored (full values,
 	// low part included). Each one starts a free zone.
 	Frontiers []uint64
+	// Disjoint makes every masked value one no record holds: the values in
+	// use go to a band at the top of the range, which must be free. See
+	// band below. Not with Block.
+	Disjoint bool
+}
+
+// The disjoint band. Within a segment a masked value is almost always another
+// record's real number (numbers are issued in sequence, so a segment has few
+// gaps). With Disjoint the range [lo, limit) is split in three:
+//
+//	span  [lo, top)             the values in use (lo: the lowest in use;
+//	                            top: where the top free zone starts)
+//	free  [top, bandStart)      open for the numbers the application issues next
+//	band  [bandStart, limit)    as many values as the span, unused
+//
+// span -> band and band -> span by keyed permutations, free -> free as
+// before: still one permutation of the whole range, so equal values stay equal
+// and distinct ones distinct, and no value in use masks to a value in use.
+// A value found in the band (an orphan) masks into the span. The band must
+// lie in the top free zone and leave at least as many values free as the
+// span holds; otherwise NewIdentifier* refuses.
+type band struct {
+	lo, top, start uint64
 }
 
 // Identifier masks one identifier family. It is safe for concurrent use.
 type Identifier struct {
 	spec  IdentifierSpec
+	band  *band       // with Disjoint
 	limit uint64      // 10^Width
 	free  [][2]uint64 // free zones [start, end) in units, sorted and disjoint
 	tweak []byte
@@ -111,7 +135,7 @@ func NewIdentifier(key []byte, scope string, spec IdentifierSpec, occupied []uin
 	}
 	slices.Sort(units)
 	units = slices.Compact(units)
-	return newIdentifier(key, scope, spec, limit, freeZones(units, spec.Frontiers, spec.Unit, spec.Block, limit)), nil
+	return newIdentifier(key, scope, spec, limit, freeZones(units, spec.Frontiers, spec.Unit, spec.Block, limit))
 }
 
 // NewIdentifierZones builds the mask for one family from free zones the caller
@@ -134,7 +158,7 @@ func NewIdentifierZones(key []byte, scope string, spec IdentifierSpec, zones [][
 			in = append(in, z)
 		}
 	}
-	return newIdentifier(key, scope, spec, limit, mergeZones(in)), nil
+	return newIdentifier(key, scope, spec, limit, mergeZones(in))
 }
 
 func checkSpec(key []byte, spec *IdentifierSpec) (uint64, error) {
@@ -154,8 +178,16 @@ func checkSpec(key []byte, spec *IdentifierSpec) (uint64, error) {
 	return limit, nil
 }
 
-func newIdentifier(key []byte, scope string, spec IdentifierSpec, limit uint64, free [][2]uint64) *Identifier {
+func newIdentifier(key []byte, scope string, spec IdentifierSpec, limit uint64, free [][2]uint64) (*Identifier, error) {
+	var bd *band
+	if spec.Disjoint {
+		var err error
+		if bd, err = newBand(spec, limit, free); err != nil {
+			return nil, err
+		}
+	}
 	return &Identifier{
+		band:  bd,
 		spec:  spec,
 		limit: limit,
 		free:  free,
@@ -164,7 +196,74 @@ func newIdentifier(key []byte, scope string, spec IdentifierSpec, limit uint64, 
 		tbKey: derive(key, "xdb-seed/table/v1"),
 		perms: map[[2]uint64]perm{},
 		memo:  map[uint64]uint64{},
+	}, nil
+}
+
+// newBand places the disjoint band (nil when no value is in use).
+func newBand(spec IdentifierSpec, limit uint64, free [][2]uint64) (*band, error) {
+	if spec.Block != 0 {
+		return nil, fmt.Errorf("mask: %s: a disjoint mask cannot keep blocks", spec.Family)
 	}
+	lo := uint64(1)
+	if len(free) > 0 && free[0][0] <= 1 {
+		lo = free[0][1]
+	}
+	if lo >= limit {
+		return nil, nil // nothing in use
+	}
+	if len(free) == 0 || free[len(free)-1][1] != limit {
+		return nil, fmt.Errorf("mask: %s: no free zone reaches the top of the range, so there is no room for a disjoint band", spec.Family)
+	}
+	top := free[len(free)-1][0]
+	n := top - lo
+	if limit-top < 2*n {
+		return nil, fmt.Errorf("mask: %s: the top free zone holds %d values, fewer than twice the %d in the span in use: no room for a disjoint band", spec.Family, limit-top, n)
+	}
+	return &band{lo: lo, top: top, start: limit - n}, nil
+}
+
+// Band reports the disjoint band [start, limit) in units, and the span in use
+// [lo, top) it takes; ok is false without one.
+func (id *Identifier) Band() (lo, top, start uint64, ok bool) {
+	if id.band == nil {
+		return 0, 0, 0, false
+	}
+	return id.band.lo, id.band.top, id.band.start, true
+}
+
+// inFree reports whether unit u lies in a free zone.
+func (id *Identifier) inFree(u uint64) bool {
+	i, _ := slices.BinarySearchFunc(id.free, u, func(z [2]uint64, u uint64) int {
+		if z[1] <= u {
+			return -1
+		}
+		return 1
+	})
+	return i < len(id.free) && id.free[i][0] <= u
+}
+
+// bandMask is the disjoint mapping of a unit at or above the span's start.
+func (id *Identifier) bandMask(u uint64) (uint64, Outcome) {
+	b, limit := id.band, id.limit
+	var from, to, base uint64 // the segment u is in, and where it maps
+	out := InFree
+	switch {
+	case u < b.top:
+		from, to, base = b.lo, b.top, b.start
+		if !id.inFree(u) {
+			out = Masked
+		}
+	case u >= b.start:
+		from, to, base = b.start, limit, b.lo
+	default:
+		from, to, base = b.top, b.start, b.top
+	}
+	p, ok := id.perms[[2]uint64{from, to}]
+	if !ok {
+		p = id.newPerm(from, to)
+		id.perms[[2]uint64{from, to}] = p
+	}
+	return base + p.apply(u-from), out
 }
 
 // FreeZones reports the free zones, in units, for the run report.
@@ -182,6 +281,17 @@ func (id *Identifier) Mask(v uint64) (uint64, Outcome) {
 	}
 	id.mu.Lock()
 	defer id.mu.Unlock()
+	if id.band != nil && hi >= id.band.lo {
+		m, ok := id.memo[hi]
+		out := Masked
+		if !ok {
+			m, out = id.bandMask(hi)
+			id.memo[hi] = m
+		} else if hi >= id.band.top || id.inFree(hi) {
+			out = InFree
+		}
+		return m*id.spec.Unit + lo, out
+	}
 	a, b, free := id.segment(hi)
 	out := Masked
 	if free {
