@@ -75,21 +75,26 @@ type IdentifierSpec struct {
 
 // The disjoint band. Within a segment a masked value is almost always another
 // record's real number (numbers are issued in sequence, so a segment has few
-// gaps). With Disjoint the range [lo, limit) is split in three:
+// gaps). With Disjoint the range from lo is split in four:
 //
 //	span  [lo, top)             the values in use (lo: the lowest in use;
-//	                            top: where the top free zone starts)
-//	free  [top, bandStart)      open for the numbers the application issues next
-//	band  [bandStart, limit)    as many values as the span, unused
+//	                            top: where the band's free zone starts)
+//	free  [top, start)          open for the numbers the application issues next
+//	band  [start, end)          as many values as the span, unused (the top
+//	                            end of the free zone)
+//	rest  [end, limit)          values above the free zone (a few sentinel
+//	                            numbers such as 99999999), masked as without
+//	                            Disjoint
 //
-// span -> band and band -> span by keyed permutations, free -> free as
-// before: still one permutation of the whole range, so equal values stay equal
-// and distinct ones distinct, and no value in use masks to a value in use.
-// A value found in the band (an orphan) masks into the span. The band must
-// lie in the top free zone and leave at least as many values free as the
-// span holds; otherwise NewIdentifier* refuses.
+// span -> band and band -> span by keyed permutations, free -> free and rest
+// as before: still one permutation of the whole range, so equal values stay
+// equal and distinct ones distinct, and no value of the span masks to a value
+// in use. A value found in the band (an orphan) masks into the span. The band
+// goes in the highest free zone above the lowest value in use that holds
+// twice the span (as much left free as the band takes); without one
+// NewIdentifier* refuses.
 type band struct {
-	lo, top, start uint64
+	lo, top, start, end uint64
 }
 
 // Identifier masks one identifier family. It is safe for concurrent use.
@@ -211,24 +216,28 @@ func newBand(spec IdentifierSpec, limit uint64, free [][2]uint64) (*band, error)
 	if lo >= limit {
 		return nil, nil // nothing in use
 	}
-	if len(free) == 0 || free[len(free)-1][1] != limit {
-		return nil, fmt.Errorf("mask: %s: no free zone reaches the top of the range, so there is no room for a disjoint band", spec.Family)
+	var biggest uint64
+	for i := len(free) - 1; i >= 0; i-- {
+		z := free[i]
+		if z[0] <= lo {
+			break
+		}
+		n := z[0] - lo
+		if z[1]-z[0] >= 2*n {
+			return &band{lo: lo, top: z[0], start: z[1] - n, end: z[1]}, nil
+		}
+		biggest = max(biggest, z[1]-z[0])
 	}
-	top := free[len(free)-1][0]
-	n := top - lo
-	if limit-top < 2*n {
-		return nil, fmt.Errorf("mask: %s: the top free zone holds %d values, fewer than twice the %d in the span in use: no room for a disjoint band", spec.Family, limit-top, n)
-	}
-	return &band{lo: lo, top: top, start: limit - n}, nil
+	return nil, fmt.Errorf("mask: %s: no free zone above the numbers in use holds twice their span (largest %d values): no room for a disjoint band", spec.Family, biggest)
 }
 
-// Band reports the disjoint band [start, limit) in units, and the span in use
+// Band reports the disjoint band [start, end) in units, and the span in use
 // [lo, top) it takes; ok is false without one.
-func (id *Identifier) Band() (lo, top, start uint64, ok bool) {
+func (id *Identifier) Band() (lo, top, start, end uint64, ok bool) {
 	if id.band == nil {
-		return 0, 0, 0, false
+		return 0, 0, 0, 0, false
 	}
-	return id.band.lo, id.band.top, id.band.start, true
+	return id.band.lo, id.band.top, id.band.start, id.band.end, true
 }
 
 // inFree reports whether unit u lies in a free zone.
@@ -244,7 +253,7 @@ func (id *Identifier) inFree(u uint64) bool {
 
 // bandMask is the disjoint mapping of a unit at or above the span's start.
 func (id *Identifier) bandMask(u uint64) (uint64, Outcome) {
-	b, limit := id.band, id.limit
+	b := id.band
 	var from, to, base uint64 // the segment u is in, and where it maps
 	out := InFree
 	switch {
@@ -254,7 +263,7 @@ func (id *Identifier) bandMask(u uint64) (uint64, Outcome) {
 			out = Masked
 		}
 	case u >= b.start:
-		from, to, base = b.start, limit, b.lo
+		from, to, base = b.start, b.end, b.lo
 	default:
 		from, to, base = b.top, b.start, b.top
 	}
@@ -281,7 +290,7 @@ func (id *Identifier) Mask(v uint64) (uint64, Outcome) {
 	}
 	id.mu.Lock()
 	defer id.mu.Unlock()
-	if id.band != nil && hi >= id.band.lo {
+	if id.band != nil && hi >= id.band.lo && hi < id.band.end {
 		m, ok := id.memo[hi]
 		out := Masked
 		if !ok {
