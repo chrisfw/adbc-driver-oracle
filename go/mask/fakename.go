@@ -7,7 +7,9 @@ package mask
 // without any join; case, separators and punctuation are kept. Initials
 // become a keyed letter; honorifics and suffixes (MR, JR, III, ...) and
 // connectives (AND, &, OF, THE) are kept as they are. A fake never equals
-// the word it replaces.
+// the word it replaces. A run of digits (a phone number or a date typed into
+// a contact-name field) becomes keyed digits of the same length: a name
+// column passes no number through. An ordinal's one or two digits (2ND) stay.
 
 import (
 	"crypto/hmac"
@@ -99,6 +101,19 @@ func (f *FakeNames) Fake(v string) string {
 	b.Grow(len(v))
 	rs := []rune(v)
 	for i := 0; i < len(rs); {
+		if rs[i] >= '0' && rs[i] <= '9' {
+			j := i
+			for j < len(rs) && rs[j] >= '0' && rs[j] <= '9' {
+				j++
+			}
+			if j-i <= 2 && j < len(rs) && unicode.IsLetter(rs[j]) {
+				b.WriteString(string(rs[i:j])) // an ordinal (2ND, 3RD): kept, as the suffix words are
+			} else {
+				b.WriteString(f.digitRun(string(rs[i:j])))
+			}
+			i = j
+			continue
+		}
 		if !unicode.IsLetter(rs[i]) {
 			b.WriteRune(rs[i])
 			i++
@@ -118,6 +133,24 @@ func (f *FakeNames) Fake(v string) string {
 		i = j
 	}
 	return b.String()
+}
+
+// digitRun is keyed digits for a run of digits: the same length, never the
+// run itself.
+func (f *FakeNames) digitRun(run string) string {
+	out := make([]byte, len(run))
+	var h uint64
+	for i := range out {
+		if i%16 == 0 {
+			h = f.pick(fmt.Sprintf("digits%d", i/16), run)
+		}
+		out[i] = byte('0' + h%10)
+		h /= 10
+	}
+	if string(out) == run {
+		out[len(out)-1] = '0' + (out[len(out)-1]-'0'+1)%10
+	}
+	return string(out)
 }
 
 // caseLike gives fake the case pattern of orig: lower, Title or UPPER.
