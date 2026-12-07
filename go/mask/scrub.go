@@ -574,6 +574,12 @@ type IdentifierForm struct {
 	Pattern *regexp.Regexp
 	Value   func(sub []string) (uint64, bool)
 	Render  func(sub []string, masked uint64) string
+	// Prefix is glued before the rendered masked value (ColumnPlan.Prefix:
+	// the same mark the identifier columns of the same view carry). Text
+	// already holding a marked value is left as is, provided Pattern starts
+	// with \b: the digit windows keep the character before the digits, so
+	// the boundary does not match right after a letter.
+	Prefix string
 }
 
 type identifierDetector struct {
@@ -634,7 +640,7 @@ func (f identifierForm) replace(text string) (string, error) {
 		return "", fmt.Errorf("mask: a %s span is not a %s", f.Family, f.Family)
 	}
 	m, _ := f.id.Mask(v)
-	return f.Render(sub, m), nil
+	return f.Prefix + f.Render(sub, m), nil
 }
 
 func submatches(text string, m []int) []string {

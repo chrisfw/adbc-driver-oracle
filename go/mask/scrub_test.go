@@ -473,3 +473,48 @@ func TestScrubSpans(t *testing.T) {
 		t.Errorf("panic: %+v %+v", spans, c)
 	}
 }
+
+// A view that marks masked identifiers (ColumnPlan.Prefix, IdentifierForm
+// .Prefix) marks the column and the text the same way; without a prefix
+// nothing changes (exports).
+func TestIdentifierPrefixColumnAndText(t *testing.T) {
+	id := testAccountID(t, 0, [][2]uint64{{1, 100000}, {500000000, 1000000000}})
+	forms := testAccountForms("0259")
+	for i := range forms {
+		forms[i].Prefix = "M"
+	}
+	det, err := NewIdentifierDetector(forms, map[string]*Identifier{"account": id})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := newTestScrubber(t, det)
+	k, err := kernelFor(ColumnPlan{Disposition: Mask, Kind: KindGeneric, Style: StyleIdentifier, Identifier: id, Prefix: "M"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain, _ := kernelFor(ColumnPlan{Disposition: Mask, Kind: KindGeneric, Style: StyleIdentifier, Identifier: id})
+	v := uint64(123456789001)
+	m, _ := id.Mask(v)
+	raw := fmt.Sprintf("%012d", v)
+	col := k(raw, nil)
+	if col != fmt.Sprintf("M%012d", m) {
+		t.Fatalf("column: %q", col)
+	}
+	if got := plain(raw, nil); got != fmt.Sprintf("%012d", m) {
+		t.Fatalf("no prefix: %q", got)
+	}
+	got, _ := s.Scrub("re acct " + raw + ", see note")
+	if want := "re acct " + col + ", see note"; got != want {
+		t.Fatalf("text: got %q want %q", got, want)
+	}
+	// Text already holding a marked value is left as is: digitWindows keeps
+	// the character before the digits, so the forms' \b does not match after
+	// the mark (an AI comment read back is not masked twice).
+	if again, _ := s.Scrub("re acct " + col); again != "re acct "+col {
+		t.Fatalf("marked text masked again: %q", again)
+	}
+	// Not a number: redacted, never the value, prefix or not.
+	if got := k("12AB", nil); strings.Contains(got, "12AB") {
+		t.Fatalf("non-number leaked: %q", got)
+	}
+}
