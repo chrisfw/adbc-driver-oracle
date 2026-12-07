@@ -73,3 +73,32 @@ func TestFakeNameArray(t *testing.T) {
 		t.Fatalf("%v changed=%d", s, changed)
 	}
 }
+
+// A phone number or a date in a contact-name field is not passed through:
+// each digit run becomes keyed digits of the same length (anh clone
+// 2026-12-07: CIPHONE.CONTACT held "999 999 9999" and "9/99/99" shapes).
+func TestFakeNameDigits(t *testing.T) {
+	f, err := NewFakeNames(testKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range []string{"802 555 0142", "1/23/24", "12/31/2019", "20240131", "SMITH 3", "0", "99-99-9999"} {
+		got := f.Fake(v)
+		if got == v || len(got) != len(v) {
+			t.Errorf("%q -> %q", v, got)
+		}
+		for i := range v {
+			isD := v[i] >= '0' && v[i] <= '9'
+			if isD != (got[i] >= '0' && got[i] <= '9') {
+				t.Errorf("%q -> %q: shape changed", v, got)
+				break
+			}
+		}
+		if f.Fake(v) != got {
+			t.Errorf("%q: not stable", v)
+		}
+	}
+	if strings.Contains(f.Fake("call 802 555 0142"), "555") || f.Fake("SMITH 2ND")[6] != '2' {
+		t.Error("digits passed through")
+	}
+}
