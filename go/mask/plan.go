@@ -87,6 +87,11 @@ type ColumnPlan struct {
 	// identifier masks), never read from rules.
 	Scrubber   *Scrubber
 	Identifier *Identifier
+	// Prefix is glued before every masked identifier a StyleIdentifier
+	// column renders (e.g. "M"): a masked number is another real customer's
+	// number, so a view that people read (the bridge's model path) marks it
+	// as not real. Exports leave it empty and keep plain numbers.
+	Prefix string
 }
 
 // Plan has one entry per output column, in output order.
