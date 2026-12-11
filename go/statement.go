@@ -288,8 +288,9 @@ func (s *statementImpl) ExecuteQuery(ctx context.Context) (array.RecordReader, i
 
 	// Build query args from bind parameters
 	args := s.extractBindArgs(0)
+	shape := s.queryBindShape(ctx, args)
 
-	prepared, err := s.preparedStmt(ctx, nil)
+	prepared, err := s.preparedStmt(ctx, shape)
 	if err != nil {
 		return nil, -1, err
 	}
@@ -442,6 +443,40 @@ func (s *statementImpl) arrayBindArgs(rec arrow.RecordBatch, shape []bool) []int
 		args[col] = arrowColumnToSliceRange(rec.Column(col), 0, nrow, asClob)
 	}
 	return args
+}
+
+// queryBindShape is ExecuteQuery's answer to boundBindShape: a bound string
+// wider than the server's varchar limit (4000 bytes on MAX_STRING_SIZE=STANDARD)
+// goes in as a go_ora.Clob, which a plain string bind refuses (ORA-01461).
+// A JSON key set read through JSON_TABLE(:1, ...) is one such value. It
+// replaces those args in place and returns the shape for preparedStmt (nil
+// when nothing is a Clob, as before, so a narrow query keeps its statement);
+// a prepared statement whose shape changes is prepared again, since flipping
+// a bind from string to Clob between executes desynchronizes go-ora.
+func (s *statementImpl) queryBindShape(ctx context.Context, args []interface{}) []bool {
+	if len(args) == 0 {
+		return nil
+	}
+	var shape []bool
+	limit := -1
+	for i, a := range args {
+		str, ok := a.(string)
+		if !ok || len(str) <= maxInlineStringBytes {
+			continue
+		}
+		if limit < 0 {
+			limit = s.cnxn.inlineStringLimit(ctx)
+		}
+		if len(str) <= limit {
+			continue
+		}
+		if shape == nil {
+			shape = make([]bool, len(args))
+		}
+		shape[i] = true
+		args[i] = go_ora.Clob{String: str, Valid: true}
+	}
+	return shape
 }
 
 // extractBindArgs extracts parameter values from the bind RecordBatch at the given row index.

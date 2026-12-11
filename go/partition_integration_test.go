@@ -17,9 +17,9 @@ package oracle
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -89,6 +89,13 @@ func readWholeQuery(ctx context.Context, t *testing.T, cnxn adbc.Connection, que
 func partitionedRead(ctx context.Context, t *testing.T, db adbc.Database, cnxn adbc.Connection,
 	query string, opts map[string]string) (rows []string, schema *arrow.Schema, descs []partitionDescriptor) {
 	t.Helper()
+	return partitionedReadBound(ctx, t, db, cnxn, query, opts, nil)
+}
+
+// partitionedReadBound is partitionedRead with one bound row (nil: none).
+func partitionedReadBound(ctx context.Context, t *testing.T, db adbc.Database, cnxn adbc.Connection,
+	query string, opts map[string]string, bind arrow.RecordBatch) (rows []string, schema *arrow.Schema, descs []partitionDescriptor) {
+	t.Helper()
 
 	stmt, err := cnxn.NewStatement()
 	if err != nil {
@@ -101,6 +108,11 @@ func partitionedRead(ctx context.Context, t *testing.T, db adbc.Database, cnxn a
 	for k, v := range opts {
 		if err := stmt.SetOption(k, v); err != nil {
 			t.Fatalf("SetOption(%s=%s): %v", k, v, err)
+		}
+	}
+	if bind != nil {
+		if err := stmt.Bind(ctx, bind); err != nil {
+			t.Fatalf("Bind: %v", err)
 		}
 	}
 
@@ -682,35 +694,101 @@ func TestIntegration_PartitionCountOne(t *testing.T) {
 	assertSameMultiset(t, "single", got, want)
 }
 
-// A descriptor carries only SQL, so a bound parameter would arrive unbound.
-// Refusing is the only answer that does not return wrong data.
-func TestIntegration_PartitionsRejectBoundParameters(t *testing.T) {
-	ctx, _, cnxn := openPartitionDatabase(t, nil)
+// Bound parameters travel in every descriptor. A number bind goes through a
+// ROWID-range split; a key set too wide for a varchar bind (a JSON array read
+// through JSON_TABLE, bound as a Clob) goes through the single partition the
+// planner gives any query with a subquery. Each returns the rows the same
+// filter written as literals returns.
+func TestIntegration_PartitionsCarryBoundParameters(t *testing.T) {
+	ctx, db, cnxn := openPartitionDatabase(t, nil)
 
+	const table = "P43_BINDS"
+	dropTable(ctx, t, cnxn, table)
+	execUpdate(ctx, t, cnxn, `CREATE TABLE `+table+` (ID NUMBER(10), GRP NUMBER(2), PAD VARCHAR2(200))`)
+	t.Cleanup(func() { dropTable(ctx, t, cnxn, table) })
+	execUpdate(ctx, t, cnxn, `INSERT INTO `+table+`
+		SELECT LEVEL, MOD(LEVEL, 7), RPAD('y', 200, 'y') FROM DUAL CONNECT BY LEVEL <= 20000`)
+	waitForFlashback(ctx, t, cnxn, table)
+
+	var keys []string
+	for id := 3; id <= 20000; id += 3 {
+		keys = append(keys, strconv.Itoa(id))
+	}
+	js := "[" + strings.Join(keys, ",") + "]" // ~40 KB: past any varchar bind
+	want, _ := readWholeQuery(ctx, t, cnxn, "SELECT ID, GRP FROM "+table+" WHERE MOD(ID, 3) = 0 AND GRP <> 2")
+	query := "SELECT ID, GRP FROM " + table + " t WHERE t.ID IN (SELECT k.K FROM JSON_TABLE(:1, '$[*]' COLUMNS (K NUMBER PATH '$')) k) AND t.GRP <> :2"
+
+	bind := func() arrow.RecordBatch {
+		sb := array.NewStringBuilder(memory.DefaultAllocator)
+		sb.Append(js)
+		ib := array.NewInt64Builder(memory.DefaultAllocator)
+		ib.Append(2)
+		cols := []arrow.Array{sb.NewArray(), ib.NewArray()}
+		rec := array.NewRecordBatch(arrow.NewSchema([]arrow.Field{{Name: "p1", Type: arrow.BinaryTypes.String}, {Name: "p2", Type: arrow.PrimitiveTypes.Int64}}, nil), cols, 1)
+		for _, c := range cols {
+			c.Release()
+		}
+		return rec
+	}
+	for _, n := range []string{"4", "1"} {
+		rec := bind()
+		got, _, descs := partitionedReadBound(ctx, t, db, cnxn, query, map[string]string{OptionPartitionCount: n}, rec)
+		rec.Release()
+		assertSameMultiset(t, "JSON key set, partition_count "+n, got, want)
+		for i, d := range descs {
+			if len(d.Binds) != 2 || d.Binds[0].Kind != "s" || d.Binds[1] != (partitionBind{Kind: "i", Value: "2"}) {
+				t.Fatalf("partition %d binds %+v", i, d.Binds)
+			}
+		}
+	}
+
+	// A split read: the bound number in every slice.
+	rec := intRecord(t, "P", 1) // one row, value 0
+	got, _, descs := partitionedReadBound(ctx, t, db, cnxn, "SELECT ID, GRP FROM "+table+" WHERE GRP <> :1",
+		map[string]string{OptionPartitionCount: "4"}, rec)
+	rec.Release()
+	wantSplit, _ := readWholeQuery(ctx, t, cnxn, "SELECT ID, GRP FROM "+table+" WHERE GRP <> 0")
+	assertSameMultiset(t, "split, bound number", got, wantSplit)
+	if len(descs) < 2 {
+		t.Errorf("the bound read was not split (%d partitions)", len(descs))
+	}
+	for i, d := range descs {
+		if len(d.Binds) != 1 || d.Binds[0] != (partitionBind{Kind: "i", Value: "0"}) {
+			t.Fatalf("slice %d binds %+v", i, d.Binds)
+		}
+	}
+
+	// Two bound rows are not one read's partitions.
 	stmt, err := cnxn.NewStatement()
 	if err != nil {
-		t.Fatalf("NewStatement: %v", err)
+		t.Fatal(err)
 	}
 	defer stmt.Close()
-	if err := stmt.SetSqlQuery("SELECT ID FROM DUAL WHERE 1 = :1"); err != nil {
-		t.Fatalf("SetSqlQuery: %v", err)
+	if err := stmt.SetSqlQuery("SELECT ID FROM " + table + " WHERE ID = :1"); err != nil {
+		t.Fatal(err)
 	}
-	rec := intRecord(t, "ID", 1)
+	rec = intRecord(t, "ID", 2)
 	defer rec.Release()
 	if err := stmt.Bind(ctx, rec); err != nil {
-		t.Fatalf("Bind: %v", err)
+		t.Fatal(err)
 	}
+	if _, _, _, err := stmt.ExecutePartitions(ctx); err == nil || !strings.Contains(err.Error(), "bound rows") {
+		t.Errorf("two bound rows: %v", err)
+	}
+}
 
-	_, _, _, err = stmt.ExecutePartitions(ctx)
-	if err == nil {
-		t.Fatal("ExecutePartitions accepted bound parameters, so the slices would run with unbound placeholders")
+func TestPartitionBindsRoundTrip(t *testing.T) {
+	in := []interface{}{nil, "x", int64(9007199254740993), 1.5}
+	bs, err := encodeBinds(in)
+	if err != nil {
+		t.Fatal(err)
 	}
-	var adbcErr adbc.Error
-	if !strings.Contains(err.Error(), "bound parameters") {
-		t.Errorf("error does not explain the problem: %v", err)
+	out, err := decodeBinds(bs)
+	if err != nil || len(out) != 4 || out[0] != nil || out[1] != "x" || out[2] != int64(9007199254740993) || out[3] != 1.5 {
+		t.Fatal(out, err)
 	}
-	if errors.As(err, &adbcErr) && adbcErr.Code != adbc.StatusNotImplemented {
-		t.Errorf("status = %v, want StatusNotImplemented", adbcErr.Code)
+	if _, err := encodeBinds([]interface{}{[]byte{1}}); err == nil {
+		t.Fatal("bytes encoded")
 	}
 }
 
