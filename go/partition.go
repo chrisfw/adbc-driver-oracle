@@ -28,6 +28,8 @@ import (
 	"github.com/apache/arrow-adbc/go/adbc"
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
+
+	go_ora "github.com/sijms/go-ora/v2"
 )
 
 // itoa is strconv.Itoa, named short because it appears inside SQL building.
@@ -91,6 +93,91 @@ type partitionDescriptor struct {
 	// infer they could disagree with each other and with the schema
 	// ExecutePartitions returned. Keyed by column index.
 	NumberTypes map[int]string `json:"number_types,omitempty"`
+
+	// Binds are the statement's bound parameters (:1, :2, ...), one row,
+	// which every slice is executed with. A slice keeps the statement's own
+	// placeholders, and the predicates the planner adds are literals, so
+	// the same values fit every slice. Typed text, so an int64 survives the
+	// JSON round trip.
+	Binds []partitionBind `json:"binds,omitempty"`
+}
+
+// partitionBind is one bound value in a descriptor.
+type partitionBind struct {
+	Kind  string `json:"k"` // s string, i int64, f float64, n NULL
+	Value string `json:"v,omitempty"`
+}
+
+// encodeBinds is a bound row's values as descriptor binds; a value of
+// another type is refused (it would not survive the descriptor).
+func encodeBinds(args []interface{}) ([]partitionBind, error) {
+	if len(args) == 0 {
+		return nil, nil
+	}
+	out := make([]partitionBind, len(args))
+	for i, a := range args {
+		switch v := a.(type) {
+		case nil:
+			out[i] = partitionBind{Kind: "n"}
+		case string:
+			out[i] = partitionBind{Kind: "s", Value: v}
+		case int64:
+			out[i] = partitionBind{Kind: "i", Value: strconv.FormatInt(v, 10)}
+		case float64:
+			out[i] = partitionBind{Kind: "f", Value: strconv.FormatFloat(v, 'g', -1, 64)}
+		default:
+			return nil, fmt.Errorf("bound parameter %d is a %T, which a partition descriptor cannot carry: bind it as a string or a number", i+1, a)
+		}
+	}
+	return out, nil
+}
+
+// decodeBinds is encodeBinds' inverse.
+func decodeBinds(bs []partitionBind) ([]interface{}, error) {
+	if len(bs) == 0 {
+		return nil, nil
+	}
+	out := make([]interface{}, len(bs))
+	for i, b := range bs {
+		switch b.Kind {
+		case "n":
+		case "s":
+			out[i] = b.Value
+		case "i":
+			n, err := strconv.ParseInt(b.Value, 10, 64)
+			if err != nil {
+				return nil, fmt.Errorf("bind %d: %w", i+1, err)
+			}
+			out[i] = n
+		case "f":
+			f, err := strconv.ParseFloat(b.Value, 64)
+			if err != nil {
+				return nil, fmt.Errorf("bind %d: %w", i+1, err)
+			}
+			out[i] = f
+		default:
+			return nil, fmt.Errorf("bind %d has kind %q", i+1, b.Kind)
+		}
+	}
+	return out, nil
+}
+
+// clobWide replaces, in args, each string past the server's varchar limit
+// with a go_ora.Clob (a plain string bind refuses it: ORA-01461).
+func (c *connectionImpl) clobWide(ctx context.Context, args []interface{}) {
+	limit := -1
+	for i, a := range args {
+		str, ok := a.(string)
+		if !ok || len(str) <= maxInlineStringBytes {
+			continue
+		}
+		if limit < 0 {
+			limit = c.inlineStringLimit(ctx)
+		}
+		if len(str) > limit {
+			args[i] = go_ora.Clob{String: str, Valid: true}
+		}
+	}
 }
 
 const partitionDescriptorVersion = 1
@@ -507,8 +594,13 @@ func (c *connectionImpl) planPartitions(ctx context.Context, q *splittableQuery,
 // decimal128(7,2) where another returned decimal128(5,0), and neither would
 // match the schema returned here. So the types are decided once, against the
 // whole table at the snapshot, and pinned into every descriptor.
-func (s *statementImpl) partitionSchema(ctx context.Context, query, scn string) (*arrow.Schema, map[int]arrow.DataType, error) {
+func (s *statementImpl) partitionSchema(ctx context.Context, query, scn string, binds []partitionBind) (*arrow.Schema, map[int]arrow.DataType, error) {
 	pol := s.cnxn.typePolicy()
+	args, err := decodeBinds(binds)
+	if err != nil {
+		return nil, nil, err
+	}
+	s.cnxn.clobWide(ctx, args)
 
 	base := query
 	if scn != "" {
@@ -530,7 +622,7 @@ func (s *statementImpl) partitionSchema(ctx context.Context, query, scn string) 
 	// read had to finish the subquery before its first row, so a partitioned
 	// read ran its query twice (2026-12-03, about 6 minutes per slice of a
 	// history table).
-	rows, err := sess.QueryContext(ctx, describeQuery(base))
+	rows, err := sess.QueryContext(ctx, describeQuery(base), args...)
 	if err != nil {
 		return nil, nil, s.ErrorHelper.WrapIO(err, "could not describe the query for partitioning")
 	}
@@ -572,7 +664,7 @@ func (s *statementImpl) partitionSchema(ctx context.Context, query, scn string) 
 	} else {
 		probe = describeQuery(probe)
 	}
-	rows, err = sess.QueryContext(ctx, probe)
+	rows, err = sess.QueryContext(ctx, probe, args...)
 	if err != nil {
 		return nil, nil, s.ErrorHelper.WrapIO(err, "could not describe the query for partitioning")
 	}
@@ -597,20 +689,22 @@ func (s *statementImpl) ExecutePartitions(ctx context.Context) (*arrow.Schema, a
 	if s.query == "" {
 		return nil, none, -1, s.ErrorHelper.Errorf(adbc.StatusInvalidState, "no query set")
 	}
-	// Bound parameters are not carried in a descriptor: ReadPartition
-	// receives bytes and no bindings, so a slice would run with the
-	// placeholders unfilled. Refusing is the only honest answer.
-	if s.bindParams != nil && s.bindParams.NumCols() > 0 {
+	// Bound parameters travel in each descriptor (one row: ADBC's one
+	// result set per bound row cannot be partitions of one read).
+	if s.bindParams != nil && s.bindParams.NumCols() > 0 && s.bindParams.NumRows() != 1 {
 		return nil, none, -1, s.ErrorHelper.Errorf(adbc.StatusNotImplemented,
-			"ExecutePartitions does not support bound parameters: a partition descriptor carries only SQL, "+
-				"so the slices would execute with unbound placeholders. Inline the values in the query")
+			"ExecutePartitions with %d bound rows is not supported: bind exactly one row", s.bindParams.NumRows())
+	}
+	binds, err := encodeBinds(s.extractBindArgs(0))
+	if err != nil {
+		return nil, none, -1, s.ErrorHelper.Errorf(adbc.StatusNotImplemented, "%s", err)
 	}
 
 	want := s.partitionCount()
 
 	// One slice means nothing to split, so skip the planning work entirely.
 	if want <= 1 {
-		return s.singlePartition(ctx, "oracle.partition_count is 1")
+		return s.singlePartition(ctx, "oracle.partition_count is 1", binds)
 	}
 
 	// Reading the slices is the caller's job, and the usual way is one
@@ -636,18 +730,18 @@ func (s *statementImpl) ExecutePartitions(ctx context.Context) (*arrow.Schema, a
 	scn, err := s.cnxn.currentSCN(ctx)
 	if err != nil {
 		return s.singlePartition(ctx,
-			"the current SCN could not be read, so the slices could not be pinned to one snapshot: "+err.Error())
+			"the current SCN could not be read, so the slices could not be pinned to one snapshot: "+err.Error(), binds)
 	}
 
 	q, err := classifyQuery(ctx, s.query)
 	if err != nil {
 		var refusal splitRefusal
 		if errors.As(err, &refusal) {
-			return s.singlePartition(ctx, refusal.reason)
+			return s.singlePartition(ctx, refusal.reason, binds)
 		}
 		// The parser itself is unavailable, which is not a property of the
 		// query, so say so rather than reporting the query as unsplittable.
-		return s.singlePartition(ctx, "the SQL parser is unavailable: "+err.Error())
+		return s.singlePartition(ctx, "the SQL parser is unavailable: "+err.Error(), binds)
 	}
 
 	// Describe the query at the captured SCN before planning anything. This
@@ -656,11 +750,11 @@ func (s *statementImpl) ExecutePartitions(ctx context.Context) (*arrow.Schema, a
 	// table's last DDL cannot be, and finding that out here means falling
 	// back to one correct read rather than handing out descriptors that all
 	// fail at ReadPartition time.
-	schema, inferred, err := s.partitionSchema(ctx, s.query, scn)
+	schema, inferred, err := s.partitionSchema(ctx, s.query, scn, binds)
 	if err != nil {
 		if flashbackUnusable(err) {
 			return s.singlePartition(ctx,
-				"the query cannot be read at the captured SCN, so the slices could not share a snapshot: "+err.Error())
+				"the query cannot be read at the captured SCN, so the slices could not share a snapshot: "+err.Error(), binds)
 		}
 		return nil, none, -1, err
 	}
@@ -668,7 +762,7 @@ func (s *statementImpl) ExecutePartitions(ctx context.Context) (*arrow.Schema, a
 
 	queries, strategy, reason := s.cnxn.planPartitions(ctx, q, scn, want)
 	if len(queries) == 0 {
-		return s.singlePartition(ctx, reason)
+		return s.singlePartition(ctx, reason, binds)
 	}
 	if reason != "" && s.cnxn.Logger != nil {
 		s.cnxn.Logger.Warn("partitioned read is using a fallback strategy",
@@ -687,6 +781,7 @@ func (s *statementImpl) ExecutePartitions(ctx context.Context) (*arrow.Schema, a
 			Count:       len(queries),
 			SCN:         scn,
 			NumberTypes: pinned,
+			Binds:       binds,
 		}
 		b, err := d.encode()
 		if err != nil {
@@ -704,14 +799,14 @@ func (s *statementImpl) ExecutePartitions(ctx context.Context) (*arrow.Schema, a
 // singlePartition returns the whole query as one slice, which is what happens
 // whenever splitting is not safe or not possible. The reason is logged rather
 // than discarded, since a caller seeing one partition deserves to know why.
-func (s *statementImpl) singlePartition(ctx context.Context, reason string) (*arrow.Schema, adbc.Partitions, int64, error) {
+func (s *statementImpl) singlePartition(ctx context.Context, reason string, binds []partitionBind) (*arrow.Schema, adbc.Partitions, int64, error) {
 	if reason != "" && s.cnxn.Logger != nil {
 		s.cnxn.Logger.Info("query was not split, returning a single partition", "reason", reason)
 	}
 
 	// No SCN: one reader is a single query, and a single query in Oracle is
 	// already consistent as of the moment it starts.
-	schema, inferred, err := s.partitionSchema(ctx, s.query, "")
+	schema, inferred, err := s.partitionSchema(ctx, s.query, "", binds)
 	if err != nil {
 		return nil, adbc.Partitions{}, -1, err
 	}
@@ -721,6 +816,7 @@ func (s *statementImpl) singlePartition(ctx context.Context, reason string) (*ar
 		Index:       0,
 		Count:       1,
 		NumberTypes: encodeNumberTypes(inferred),
+		Binds:       binds,
 	}
 	b, err := d.encode()
 	if err != nil {
@@ -748,11 +844,17 @@ func (c *connectionImpl) ReadPartition(ctx context.Context, serializedPartition 
 			"partition descriptor pins a column type this driver cannot build: %s", err)
 	}
 
+	args, err := decodeBinds(d.Binds)
+	if err != nil {
+		return nil, c.ErrorHelper.Errorf(adbc.StatusInvalidArgument, "partition descriptor: %s", err)
+	}
+
 	sess, err := c.session(ctx)
 	if err != nil {
 		return nil, err
 	}
-	rows, err := sess.QueryContext(ctx, d.Query)
+	c.clobWide(ctx, args)
+	rows, err := sess.QueryContext(ctx, d.Query, args...)
 	if err != nil {
 		return nil, c.ErrorHelper.WrapIO(err, "partition read failed")
 	}
